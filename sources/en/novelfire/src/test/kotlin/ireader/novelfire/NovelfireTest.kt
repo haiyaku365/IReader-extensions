@@ -2,6 +2,7 @@ package ireader.novelfire
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NovelfireTest {
@@ -52,6 +53,55 @@ class NovelfireTest {
         assertEquals(30_000L, novelfireRetryDelayMs("600", 10_000L, 30_000L))
         assertEquals(10_000L, novelfireRetryDelayMs(null, 10_000L, 30_000L))
         assertEquals(10_000L, novelfireRetryDelayMs("nope", 10_000L, 30_000L))
+    }
+
+    @Test
+    fun `chapter count is read from the detail page header`() {
+        val html = """
+            <div class="header-stats">
+                <span><strong><i class="icon-book-open"></i> 1,117</strong><small>Chapters</small></span>
+                <span><strong class="ongoing">Ongoing</strong><small>Status</small></span>
+            </div>
+        """.trimIndent()
+
+        assertEquals(1117, parseNovelfireChapterCount(html))
+        assertEquals(0, parseNovelfireChapterCount("<div class=\"novel-title\"></div>"))
+    }
+
+    @Test
+    fun `last chapter page is discovered from pagination links`() {
+        val html = """
+            <ul class="pagination">
+                <li><a href="/book/shadow-slave/chapters?page=2">2</a></li>
+                <li><a href="/book/shadow-slave/chapters?page=12">12</a></li>
+            </ul>
+        """.trimIndent()
+
+        assertEquals(12, novelfireLastPage(html))
+    }
+
+    @Test
+    fun `last chapter page falls back to the chapter number input`() {
+        val html = """<input id="gotochapno" type="number" max="1117">"""
+
+        assertEquals(12, novelfireLastPage(html))
+        assertEquals(1, novelfireLastPage("<div>no pagination</div>"))
+    }
+
+    @Test
+    fun `cloudflare challenge pages are detected`() {
+        assertTrue(isNovelfireChallenge("<title>Just a moment...</title>"))
+        assertTrue(isNovelfireChallenge("<script src=\"https://challenges.cloudflare.com/turnstile\"></script>"))
+        assertTrue(isNovelfireChallenge("<div class=\"cf-challenge\"></div>"))
+        assertFalse(isNovelfireChallenge("<div class=\"chapter-list\"><li>Chapter 1</li></div>"))
+    }
+
+    @Test
+    fun `chapter page url keeps the page query parameter`() {
+        assertEquals(
+            "https://novelfire.net/book/shadow-slave/chapters?page=7",
+            novelfireChapterPageUrl("https://novelfire.net/", "/book/shadow-slave/", 7),
+        )
     }
 
     @Test

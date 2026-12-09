@@ -1,7 +1,10 @@
 package ireader.novelfire
 
+import io.ktor.client.HttpClient
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
+import io.ktor.http.HeadersBuilder
+import io.ktor.http.HttpHeaders
 import ireader.core.log.Log
 import ireader.core.source.Dependencies
 import ireader.core.source.SourceFactory
@@ -34,14 +37,58 @@ internal const val NOVELFIRE_MAX_RETRY_MS = 30_000L
 internal fun novelfireChapterPages(totalChapters: Int): Int =
     (totalChapters + NOVELFIRE_CHAPTERS_PER_PAGE - 1) / NOVELFIRE_CHAPTERS_PER_PAGE
 
+internal fun novelfireChapterPageUrl(baseUrl: String, novelPath: String, page: Int): String =
+    "${baseUrl.trimEnd('/')}/${novelPath.trim('/')}/chapters?page=$page"
+
 internal fun novelfireChapterPageUrls(baseUrl: String, novelPath: String, totalChapters: Int): List<String> =
     (novelfireChapterPages(totalChapters) downTo 1).map { page ->
-        "$baseUrl/${novelPath.trim('/')}/chapters?page=$page"
+        novelfireChapterPageUrl(baseUrl, novelPath, page)
     }
 
 internal fun novelfireRetryDelayMs(retryAfter: String?, defaultMs: Long, maxMs: Long): Long {
     val seconds = retryAfter?.trim()?.toLongOrNull()
     return (seconds?.times(1_000L) ?: defaultMs).coerceIn(1_000L, maxMs)
+}
+
+/**
+ * Reads the total chapter count from a novel detail page.
+ * Returns 0 when the counter is missing, which callers treat as "discover by pagination".
+ */
+internal fun parseNovelfireChapterCount(html: String): Int =
+    Ksoup.parse(html)
+        .selectFirst(".header-stats .icon-book-open")
+        ?.parent()
+        ?.text()
+        ?.replace("[^\\d]".toRegex(), "")
+        ?.toIntOrNull() ?: 0
+
+/**
+ * Finds the highest chapter-list page from a chapter listing page. Uses the
+ * pagination links first, then the chapter number input as a fallback.
+ */
+internal fun novelfireLastPage(html: String): Int {
+    val doc = Ksoup.parse(html)
+    val paginationPages = doc.select("a[href]")
+        .mapNotNull { link ->
+            Regex("[?&]page=(\\d+)").find(link.attr("href"))?.groupValues?.get(1)?.toIntOrNull()
+        }
+        .maxOrNull() ?: 0
+    val chapterInput = doc.selectFirst("#gotochapno")?.attr("max")?.toIntOrNull() ?: 0
+    return maxOf(paginationPages, novelfireChapterPages(chapterInput), 1)
+}
+
+/**
+ * NovelFire is behind a Cloudflare managed challenge that returns a 403 page
+ * with no novel markup. Plain Ktor requests cannot solve it, so callers use
+ * this to decide whether to retry through the browser engine.
+ */
+internal fun isNovelfireChallenge(html: String): Boolean {
+    val lower = html.lowercase()
+    return lower.contains("cf-challenge") ||
+        lower.contains("challenges.cloudflare.com") ||
+        lower.contains("_cf_chl_opt") ||
+        lower.contains("<title>just a moment") ||
+        lower.contains("attention required")
 }
 
 internal fun parseNovelfireChapters(html: String, baseUrl: String): List<ChapterInfo> =
@@ -59,13 +106,13 @@ internal fun parseNovelfireChapters(html: String, baseUrl: String): List<Chapter
 
 /**
  * 🔥 NovelFire Source - Declarative with SourceFactory
- * 
+ *
  * Uses @AutoSourceId for automatic ID generation.
  * Uses SourceFactory's declarative fetchers for minimal boilerplate.
  */
 @Extension
 @AutoSourceId(seed = "Novel Fire")
-abstract class Novelfire(deps: Dependencies) : SourceFactory(deps = deps) {
+abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = deps) {
 
     // ═══════════════════════════════════════════════════════════════
     // 📋 BASIC SOURCE INFO
@@ -74,6 +121,31 @@ abstract class Novelfire(deps: Dependencies) : SourceFactory(deps = deps) {
     override val baseUrl: String get() = "https://novelfire.net"
     override val id: Long get() = 7165539527173321330L
     override val name: String get() = "Novel Fire"
+
+    // ═══════════════════════════════════════════════════════════════
+    // 🌐 NETWORK
+    // ═══════════════════════════════════════════════════════════════
+
+    /**
+     * Novelfire sits behind a Cloudflare managed challenge. The default client
+     * has no CloudflareInterceptor, so every request returns the challenge page
+     * and chapter fetching fails. The cloudflareClient can solve it.
+     */
+    override val client: HttpClient
+        get() = deps.httpClients.cloudflareClient
+
+    override fun requestBuilder(url: String, block: HeadersBuilder.() -> Unit): HttpRequestBuilder {
+        return super.requestBuilder(url, block).apply {
+            headers {
+                // Cloudflare answers 403 to requests without browser-like headers.
+                append(
+                    HttpHeaders.Accept,
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+                )
+                append(HttpHeaders.AcceptLanguage, "en-US,en;q=0.9")
+            }
+        }
+    }
 
     // ═══════════════════════════════════════════════════════════════
     // 🔍 FILTERS
@@ -188,48 +260,76 @@ abstract class Novelfire(deps: Dependencies) : SourceFactory(deps = deps) {
     override suspend fun getChapterList(manga: MangaInfo, commands: List<Command<*>>): List<ChapterInfo> {
         val novelPath = manga.key.removePrefix(baseUrl).removePrefix("/")
 
-        val detailHtml = try {
-            fetchHtml(manga.key)
-        } catch (e: Exception) {
-            Log.error { "Error fetching novel details for ${manga.key}: ${e.message}" }
-            null
-        }
-        if (detailHtml == null) {
-            Log.error { "Unable to load chapter count for ${manga.key}" }
-            return emptyList()
-        }
-        val totalChapters = Ksoup.parse(detailHtml)
-            .selectFirst(".header-stats .icon-book-open")
-            ?.parent()
-            ?.text()
-            ?.trim()
-            ?.replace("[^\\d]".toRegex(), "")
-            ?.toIntOrNull() ?: 0
-        val pages = novelfireChapterPages(totalChapters)
+        val detailHtml = fetchHtml(manga.key)
+        val totalChapters = detailHtml?.let { parseNovelfireChapterCount(it) } ?: 0
 
-        // Newest chapters live on the last page. Fetch backwards so a rate limit
-        // can never hide the chapters a refresh is actually looking for.
+        // When the detail page is missing or challenge-blocked, start at page 1
+        // and let the pagination links on the first chapter page reveal the real
+        // page count. The old code simply stopped with zero pages in that case.
+        var pages = maxOf(novelfireChapterPages(totalChapters), 1)
         val chaptersByPage = mutableMapOf<Int, List<ChapterInfo>>()
-        novelfireChapterPageUrls(baseUrl, novelPath, totalChapters).forEachIndexed { index, url ->
-            val page = pages - index
-            val html = try {
-                fetchHtml(url)
-            } catch (e: Exception) {
-                Log.error { "Error fetching chapter page $page: ${e.message}" }
-                null
+        var page = pages
+
+        while (page >= 1) {
+            if (chaptersByPage.containsKey(page)) {
+                page--
+                continue
             }
+
+            val html = fetchHtml(novelfireChapterPageUrl(baseUrl, novelPath, page))
             if (html == null) {
-                Log.error { "Skipping rate limited/unavailable chapter page $page" }
-                return@forEachIndexed
+                Log.error { "Skipping unavailable chapter page $page" }
+                page--
+                continue
             }
+
             chaptersByPage[page] = parseNovelfireChapters(html, baseUrl)
+
+            val discoveredPages = novelfireLastPage(html)
+            if (discoveredPages > pages) {
+                // The chapter count was stale (or unknown). Restart from the new
+                // highest page so the newest chapters are still fetched first.
+                pages = discoveredPages
+                page = pages
+                continue
+            }
+
+            page--
         }
 
         val ascending = (1..pages).flatMap { chaptersByPage[it].orEmpty() }
+        if (ascending.isEmpty()) {
+            throw Exception(
+                "Novelfire returned no chapters for ${manga.key}. " +
+                    "The site may be blocking requests with a Cloudflare challenge."
+            )
+        }
         return applyChapterSorting(ascending)
     }
 
     private suspend fun fetchHtml(url: String): String? {
+        val ktorHtml = try {
+            fetchHtmlWithRetry(url)
+        } catch (e: Exception) {
+            Log.error { "Error requesting $url: ${e.message}" }
+            null
+        }
+        if (ktorHtml != null && !isNovelfireChallenge(ktorHtml)) {
+            return ktorHtml
+        }
+
+        val browserHtml = fetchHtmlViaBrowser(url)
+        if (browserHtml != null && !isNovelfireChallenge(browserHtml)) {
+            return browserHtml
+        }
+
+        if (ktorHtml != null && isNovelfireChallenge(ktorHtml)) {
+            Log.error { "Cloudflare challenge was not solved for $url" }
+        }
+        return null
+    }
+
+    private suspend fun fetchHtmlWithRetry(url: String): String? {
         repeat(NOVELFIRE_MAX_ATTEMPTS) { attempt ->
             val response = client.get(requestBuilder(url))
             val body = response.bodyAsText()
@@ -248,6 +348,30 @@ abstract class Novelfire(deps: Dependencies) : SourceFactory(deps = deps) {
             )
         }
         return null
+    }
+
+    /**
+     * Last resort for Cloudflare challenges: render the page in the WebView
+     * backed browser engine, which can execute the challenge JavaScript.
+     */
+    private suspend fun fetchHtmlViaBrowser(url: String): String? {
+        return try {
+            if (!deps.httpClients.browser.isAvailable()) return null
+            val result = deps.httpClients.browser.fetch(
+                url = url,
+                selector = ".chapter-list, .header-stats, #content",
+                timeout = 45_000L,
+            )
+            if (result.isSuccess && result.responseBody.isNotBlank()) {
+                result.responseBody
+            } else {
+                Log.error { "Browser engine failed for $url: ${result.error ?: result.statusCode}" }
+                null
+            }
+        } catch (e: Exception) {
+            Log.error { "Browser engine error for $url: ${e.message}" }
+            null
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════
