@@ -2,12 +2,12 @@
   {
     "name": "Novel Fire",
     "pkg": "ireader.novelfire.en",
-    "version": "2.15",
-    "code": 15,
+    "version": "2.16",
+    "code": 16,
     "lang": "en",
-    "apk": "ireader-en-novelfire-v2.15.apk",
+    "apk": "ireader-en-novelfire-v2.16.apk",
     "id": 7165539527173321330,
-    "description": "Novel Fire fork that loads pages through the WebView, bypassing Cloudflare without the interceptor error",
+    "description": "Novel Fire fork that loads pages through the WebView and shows covers",
     "nsfw": false
   },
   {
