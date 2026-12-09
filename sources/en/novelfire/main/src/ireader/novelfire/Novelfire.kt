@@ -129,12 +129,15 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
     // ═══════════════════════════════════════════════════════════════
 
     /**
-     * Novelfire sits behind a Cloudflare managed challenge. The default client
-     * has no CloudflareInterceptor, so every request returns the challenge page
-     * and chapter fetching fails. The cloudflareClient can solve it.
+     * Use the plain client and drive the WebView ourselves. The app's
+     * CloudflareInterceptor only treats a challenge as solved when it sees a
+     * new cf_clearance cookie. Novel Fire can render the page without setting
+     * one, so the interceptor reports "Can't bypass the cloudflare" even while
+     * its WebView is showing the chapter. The browser engine captures the
+     * rendered HTML instead, so it does not depend on that cookie.
      */
     override val client: HttpClient
-        get() = deps.httpClients.cloudflareClient
+        get() = deps.httpClients.default
 
     override fun requestBuilder(url: String, block: HeadersBuilder.() -> Unit): HttpRequestBuilder {
         return super.requestBuilder(url, block).apply {
@@ -145,8 +148,24 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
                     "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
                 )
                 append(HttpHeaders.AcceptLanguage, "en-US,en;q=0.9")
+                // Chapter pages change as soon as a chapter is released.
+                append(HttpHeaders.CacheControl, "no-cache")
             }
         }
+    }
+
+    /**
+     * Detail pages are behind the same challenge. Without this override the
+     * default request goes through CloudflareInterceptor and can surface
+     * "Can't bypass the cloudflare" before the chapter list is even requested.
+     */
+    override suspend fun getMangaDetailsRequest(
+        manga: MangaInfo,
+        commands: List<Command<*>>,
+    ): Document {
+        val html = fetchHtml(manga.key)
+            ?: throw Exception("Unable to fetch ${manga.key}. The site may be blocking requests.")
+        return Ksoup.parse(html)
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -359,6 +378,10 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
             // WebView displayed the new chapter.
             val response = client.get(requestBuilder(url).apply { forceRefresh() })
             val body = response.bodyAsText()
+
+            // A bare 403/503 is Cloudflare's block even when the body has none
+            // of the usual challenge markers. Let the browser engine render it.
+            if (response.status.value == 403 || response.status.value == 503) return null
             val rateLimited = response.status.value == 429 ||
                 body.contains("you are being rate limited", ignoreCase = true)
             if (!rateLimited) return body
