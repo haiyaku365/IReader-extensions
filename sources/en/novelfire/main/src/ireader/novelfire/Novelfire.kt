@@ -36,6 +36,13 @@ internal const val NOVELFIRE_DEFAULT_RETRY_MS = 10_000L
 internal const val NOVELFIRE_MAX_RETRY_MS = 30_000L
 internal const val NOVELFIRE_PAGE_DELAY_MS = 300L
 
+// Novel Fire renders real cover URLs in `src`. It only uses `data-src` for
+// the lazy footer logo, so reading `data-src` left every cover blank.
+internal const val NOVELFIRE_COVER_SELECTOR = ".novel-cover img"
+internal const val NOVELFIRE_COVER_ATT = "src"
+internal const val NOVELFIRE_DETAIL_COVER_SELECTOR = ".cover > img"
+internal const val NOVELFIRE_DETAIL_COVER_ATT = "src"
+
 internal fun novelfireChapterPages(totalChapters: Int): Int =
     (totalChapters + NOVELFIRE_CHAPTERS_PER_PAGE - 1) / NOVELFIRE_CHAPTERS_PER_PAGE
 
@@ -197,8 +204,8 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
                 nameSelector = "h4.novel-title",
                 linkSelector = "a",
                 linkAtt = "href",
-                coverSelector = ".novel-cover img",
-                coverAtt = "data-src",
+                coverSelector = NOVELFIRE_COVER_SELECTOR,
+                coverAtt = NOVELFIRE_COVER_ATT,
                 addBaseUrlToLink = true,
                 addBaseurlToCoverLink = true
             ),
@@ -209,8 +216,8 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
                 nameSelector = "h4.novel-title",
                 linkSelector = "a",
                 linkAtt = "href",
-                coverSelector = ".novel-cover img",
-                coverAtt = "data-src",
+                coverSelector = NOVELFIRE_COVER_SELECTOR,
+                coverAtt = NOVELFIRE_COVER_ATT,
                 addBaseUrlToLink = true,
                 addBaseurlToCoverLink = true
             ),
@@ -222,8 +229,8 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
                 nameAtt = "title",
                 linkSelector = "a",
                 linkAtt = "href",
-                coverSelector = ".novel-cover > img",
-                coverAtt = "src",
+                coverSelector = NOVELFIRE_COVER_SELECTOR,
+                coverAtt = NOVELFIRE_COVER_ATT,
                 addBaseUrlToLink = true,
                 addBaseurlToCoverLink = true,
                 type = SourceFactory.Type.Search
@@ -236,8 +243,9 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
     override val detailFetcher: Detail
         get() = SourceFactory.Detail(
             nameSelector = ".novel-title",
-            coverSelector = ".cover > img",
-            coverAtt = "data-src",
+            coverSelector = NOVELFIRE_DETAIL_COVER_SELECTOR,
+            coverAtt = NOVELFIRE_DETAIL_COVER_ATT,
+            addBaseurlToCoverLink = true,
             descriptionSelector = ".summary .content",
             authorBookSelector = ".author .property-item > span",
             categorySelector = ".categories .property-item",

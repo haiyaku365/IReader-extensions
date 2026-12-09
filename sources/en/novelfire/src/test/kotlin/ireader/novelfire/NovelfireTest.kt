@@ -1,5 +1,6 @@
 package ireader.novelfire
 
+import com.fleeksoft.ksoup.Ksoup
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -133,5 +134,37 @@ class NovelfireTest {
         assertEquals("Chapter 3255 - Near the End", chapters[0].name)
         assertEquals("https://novelfire.net/book/shadow-slave/chapter-3255", chapters[0].key)
         assertEquals("https://novelfire.net/book/shadow-slave/chapter-3256", chapters[1].key)
+    }
+
+    @Test
+    fun `cover config reads the src attribute rendered pages use`() {
+        assertEquals("src", NOVELFIRE_COVER_ATT)
+        assertEquals("src", NOVELFIRE_DETAIL_COVER_ATT)
+
+        val listHtml = """
+            <div class="novel-item">
+                <figure class="novel-cover">
+                    <img src="/server-1/demonic-ponstar-system.jpg" alt="Demonic">
+                </figure>
+            </div>
+        """.trimIndent()
+        val listCover = Ksoup.parse(listHtml).selectFirst(NOVELFIRE_COVER_SELECTOR)
+        assertEquals(
+            "/server-1/demonic-ponstar-system.jpg",
+            listCover?.attr(NOVELFIRE_COVER_ATT),
+        )
+
+        val detailHtml = """
+            <div class="fixed-img">
+                <figure class="cover">
+                    <img src="https://novelfire.net/server-1/demonic-ponstar-system.jpg" alt="Demonic">
+                </figure>
+            </div>
+        """.trimIndent()
+        val detailCover = Ksoup.parse(detailHtml).selectFirst(NOVELFIRE_DETAIL_COVER_SELECTOR)
+        assertEquals(
+            "https://novelfire.net/server-1/demonic-ponstar-system.jpg",
+            detailCover?.attr(NOVELFIRE_DETAIL_COVER_ATT),
+        )
     }
 }
