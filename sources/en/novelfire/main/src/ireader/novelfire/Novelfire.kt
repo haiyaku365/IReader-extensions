@@ -43,6 +43,14 @@ internal const val NOVELFIRE_COVER_ATT = "src"
 internal const val NOVELFIRE_DETAIL_COVER_SELECTOR = ".cover > img"
 internal const val NOVELFIRE_DETAIL_COVER_ATT = "src"
 
+// Cover images are static files behind the same Cloudflare edge. Coil fetches
+// them with a raw OkHttp call that ignores Ktor's browser plugins, so without
+// these headers the request looks like a bot and the image never loads.
+internal const val NOVELFIRE_USER_AGENT =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.6478.71 Mobile Safari/537.36"
+internal const val NOVELFIRE_COVER_ACCEPT =
+    "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+
 internal fun novelfireChapterPages(totalChapters: Int): Int =
     (totalChapters + NOVELFIRE_CHAPTERS_PER_PAGE - 1) / NOVELFIRE_CHAPTERS_PER_PAGE
 
@@ -157,6 +165,24 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
                 append(HttpHeaders.AcceptLanguage, "en-US,en;q=0.9")
                 // Chapter pages change as soon as a chapter is released.
                 append(HttpHeaders.CacheControl, "no-cache")
+            }
+        }
+    }
+
+    /**
+     * Coil loads covers outside the Ktor pipeline, so neither the browser user
+     * agent nor the source headers above are applied. Novel Fire serves the
+     * images from the same protected host and expects a browser-like request
+     * with its own site as the referrer.
+     */
+    override fun getCoverRequest(url: String): Pair<HttpClient, HttpRequestBuilder> {
+        return client to HttpRequestBuilder().apply {
+            url(url)
+            headers {
+                append(HttpHeaders.UserAgent, NOVELFIRE_USER_AGENT)
+                append(HttpHeaders.Accept, NOVELFIRE_COVER_ACCEPT)
+                append(HttpHeaders.AcceptLanguage, "en-US,en;q=0.9")
+                append(HttpHeaders.Referrer, "$baseUrl/")
             }
         }
     }
