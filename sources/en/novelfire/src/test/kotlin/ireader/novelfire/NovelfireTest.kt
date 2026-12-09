@@ -1,6 +1,7 @@
 package ireader.novelfire
 
 import com.fleeksoft.ksoup.Ksoup
+import ireader.core.source.model.ChapterInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -217,4 +218,55 @@ class NovelfireTest {
         ).selectFirst(".novel-item")!!
         assertNull(novelfireRealCoverUrl(placeholderOnly))
     }
+
+    @Test
+    fun `chapter cache round trips without losing titles`() {
+        val chapters = listOf(
+            ChapterInfo(
+                key = "https://novelfire.net/book/shadow-slave/chapter-1",
+                name = "Chapter 1 - The Beginning",
+                dateUpload = 1_700_000_000_000L,
+                number = 1f,
+            ),
+            ChapterInfo(
+                key = "https://novelfire.net/book/shadow-slave/chapter-2",
+                name = "Chapter 2: A Tab\tand newline\ninside",
+                dateUpload = 1_700_000_100_000L,
+                number = 2f,
+            ),
+        )
+
+        val encoded = encodeNovelfireChapterCache(chapters, savedAt = 999L)
+        val decoded = decodeNovelfireChapterCache(encoded)
+
+        assertEquals(999L, decoded!!.first)
+        assertEquals(chapters[0], decoded.second[0])
+        assertEquals("Chapter 2: A Tab and newline inside", decoded.second[1].name)
+        assertEquals(2f, decoded.second[1].number)
+    }
+
+    @Test
+    fun `incremental refresh replaces the overlapping tail and keeps new chapters`() {
+        val cached = listOf(chapter(1), chapter(2), chapter(3))
+        val fetched = listOf(chapter(3), chapter(4), chapter(5))
+
+        val merged = mergeNovelfireChapters(cached, fetched)
+
+        assertEquals(listOf(1, 2, 3, 4, 5), merged.map { it.number.toInt() })
+        assertEquals(5, merged.size)
+    }
+
+    @Test
+    fun `chapter cache keys are stable and unique per novel`() {
+        val first = novelfireCacheKey("book/shadow-slave")
+        assertEquals(first, novelfireCacheKey("book/shadow-slave"))
+        assertTrue(first != novelfireCacheKey("book/other-novel"))
+        assertFalse(first.contains("/"))
+    }
+
+    private fun chapter(number: Int) = ChapterInfo(
+        key = "https://novelfire.net/book/shadow-slave/chapter-$number",
+        name = "Chapter $number",
+        number = number.toFloat(),
+    )
 }

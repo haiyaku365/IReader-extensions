@@ -19,9 +19,22 @@ import ireader.core.source.model.MangaInfo
 import ireader.core.source.model.Page
 import ireader.core.source.model.Text
 import com.fleeksoft.ksoup.Ksoup
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import com.fleeksoft.ksoup.nodes.Document
 import com.fleeksoft.ksoup.nodes.Element
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import tachiyomix.annotations.Extension
 import tachiyomix.annotations.AutoSourceId
 
@@ -35,7 +48,11 @@ internal const val NOVELFIRE_CHAPTERS_PER_PAGE = 100
 internal const val NOVELFIRE_MAX_ATTEMPTS = 4
 internal const val NOVELFIRE_DEFAULT_RETRY_MS = 10_000L
 internal const val NOVELFIRE_MAX_RETRY_MS = 30_000L
-internal const val NOVELFIRE_PAGE_DELAY_MS = 300L
+internal const val NOVELFIRE_PARALLEL_PAGES = 4
+internal const val DETAIL_CACHE_MS = 20_000L
+internal const val CHAPTER_CACHE_MAX_AGE_MS = 14L * 24 * 60 * 60 * 1000
+internal const val CHAPTER_CACHE_INDEX_KEY = "nf_chapter_cache_index"
+internal const val CHAPTER_CACHE_MAX_ENTRIES = 12
 
 // Novel Fire renders real cover URLs in `src`. It only uses `data-src` for
 // the lazy footer logo, so reading `data-src` left every cover blank.
@@ -166,6 +183,16 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
     override val client: HttpClient
         get() = deps.httpClients.default
 
+    // A refresh asks for the detail page twice (metadata + chapter count).
+    // Reuse the first response for a short window instead of downloading it again.
+    private var detailCacheUrl: String? = null
+    private var detailCacheHtml: String? = null
+    private var detailCacheAt: Long = 0L
+
+    // The browser engine owns a single WebView, so only one page can be
+    // rendered at a time. HTTP requests can still run in parallel.
+    private val browserMutex = Mutex()
+
     override fun requestBuilder(url: String, block: HeadersBuilder.() -> Unit): HttpRequestBuilder {
         return super.requestBuilder(url, block).apply {
             headers {
@@ -208,7 +235,7 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
         manga: MangaInfo,
         commands: List<Command<*>>,
     ): Document {
-        val html = fetchHtml(manga.key)
+        val html = fetchDetailHtml(manga.key)
             ?: throw Exception("Unable to fetch ${manga.key}. The site may be blocking requests.")
         return Ksoup.parse(html)
     }
@@ -367,63 +394,174 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
     // ═══════════════════════════════════════════════════════════════
     override suspend fun getChapterList(manga: MangaInfo, commands: List<Command<*>>): List<ChapterInfo> {
         val novelPath = manga.key.removePrefix(baseUrl).removePrefix("/")
-
-        val detailHtml = fetchHtml(manga.key)
+        val detailHtml = fetchDetailHtml(manga.key)
         val totalChapters = detailHtml?.let { parseNovelfireChapterCount(it) } ?: 0
+        val advertisedPages = maxOf(novelfireChapterPages(totalChapters), 1)
+        val cacheKey = novelfireCacheKey(novelPath)
+        val cached = loadCachedChapters(cacheKey)
 
-        // When the detail page is missing or challenge-blocked, start at page 1
-        // and let the pagination links on the first chapter page reveal the real
-        // page count. The old code simply stopped with zero pages in that case.
-        var pages = maxOf(novelfireChapterPages(totalChapters), 1)
-        val chaptersByPage = mutableMapOf<Int, List<ChapterInfo>>()
-        var page = pages
-
-        while (page >= 1) {
-            if (chaptersByPage.containsKey(page)) {
-                page--
-                continue
-            }
-
-            val html = fetchHtml(novelfireChapterPageUrl(baseUrl, novelPath, page))
-            if (html == null) {
-                // Keep this below error level: the app treats the last error log
-                // as a rate-limit signal and would discard the chapters we did
-                // fetch.
-                Log.warn { "Skipping unavailable chapter page $page" }
-                page--
-                continue
-            }
-
-            chaptersByPage[page] = parseNovelfireChapters(html, baseUrl)
-
-            val discoveredPages = novelfireLastPage(html)
-            if (discoveredPages > pages) {
-                // The chapter count was stale (or unknown). Restart from the new
-                // highest page so the newest chapters are still fetched first.
-                pages = discoveredPages
-                page = pages
-                continue
-            }
-
-            // The site throttles bursts of chapter-page requests. A small pause
-            // keeps a refresh from tripping its rate limit and losing pages.
-            if (page > 1) delay(NOVELFIRE_PAGE_DELAY_MS)
-            page--
+        // Nothing was released since the last successful refresh. Rebuilding the
+        // list from 30+ pages only to return the same chapters is wasted work.
+        if (cached != null && totalChapters > 0 && cached.size == totalChapters) {
+            return applyChapterSorting(cached)
         }
 
-        val ascending = (1..pages).flatMap { chaptersByPage[it].orEmpty() }
-        if (ascending.isEmpty()) {
+        var chapters: List<ChapterInfo>? = null
+        if (cached != null && cached.isNotEmpty() && totalChapters > cached.size) {
+            // New chapters are appended at the end, so only the tail pages can
+            // have changed. Splice them onto the cached list instead of
+            // downloading the whole table of contents again.
+            val neededPages =
+                (totalChapters - cached.size) / NOVELFIRE_CHAPTERS_PER_PAGE + 2
+            val firstPage = maxOf(1, advertisedPages - neededPages + 1)
+            val fetched = fetchChapterRange(novelPath, firstPage, advertisedPages)
+            val merged = mergeNovelfireChapters(cached, fetched)
+            if (merged.size == totalChapters) chapters = merged
+        }
+
+        // First visit, a shortened list, or an incomplete tail: start over.
+        if (chapters == null) {
+            chapters = fetchChapterRange(novelPath, 1, advertisedPages)
+        }
+
+        if (totalChapters > 0 && chapters.size == totalChapters) {
+            saveCachedChapters(cacheKey, chapters)
+        }
+
+        if (chapters.isEmpty()) {
             throw Exception(
                 "Novelfire returned no chapters for ${manga.key}. " +
                     "The site may be blocking requests with a Cloudflare challenge."
             )
         }
-        return applyChapterSorting(ascending)
+        return applyChapterSorting(chapters)
     }
 
-    private suspend fun fetchHtml(url: String): String? {
+    /**
+     * Fetches chapter pages [firstPage] through the real last page. The newest
+     * page is always re-downloaded and is also used to discover the last page,
+     * because the chapter count on the detail page can lag behind a release.
+     * Older pages are immutable and are allowed to come from the HTTP cache.
+     */
+    private suspend fun fetchChapterRange(
+        novelPath: String,
+        firstPage: Int,
+        knownPages: Int,
+    ): List<ChapterInfo> {
+        var pages = maxOf(knownPages, firstPage, 1)
+
+        var probePage = pages
+        var probeHtml: String? = null
+        while (probePage >= 1 && probeHtml == null) {
+            probeHtml = fetchHtml(
+                novelfireChapterPageUrl(baseUrl, novelPath, probePage),
+                forceRefresh = true,
+            )
+            if (probeHtml == null) {
+                Log.warn { "Skipping unavailable chapter page $probePage" }
+                probePage--
+            }
+        }
+        val firstHtml = probeHtml
+            ?: throw Exception(
+                "Novelfire returned no chapters for $novelPath. " +
+                    "The site may be blocking requests with a Cloudflare challenge."
+            )
+
+        pages = maxOf(pages, novelfireLastPage(firstHtml), probePage)
+
+        val chaptersByPage = java.util.concurrent.ConcurrentHashMap<Int, List<ChapterInfo>>()
+        chaptersByPage[probePage] = parseNovelfireChapters(firstHtml, baseUrl)
+
+        val rangeStart = maxOf(firstPage, 1)
+        val pagesToFetch = (rangeStart..pages).filter { it != probePage }
+        coroutineScope {
+            val semaphore = Semaphore(NOVELFIRE_PARALLEL_PAGES)
+            pagesToFetch
+                .map { page ->
+                    async {
+                        semaphore.withPermit {
+                            val html = fetchHtml(
+                                novelfireChapterPageUrl(baseUrl, novelPath, page),
+                                // Only the true newest page gains chapters.
+                                forceRefresh = page >= pages,
+                            )
+                            if (html != null) {
+                                chaptersByPage[page] = parseNovelfireChapters(html, baseUrl)
+                            } else {
+                                // Warn, not error: the app treats the last error
+                                // log as a rate-limit signal and would throw away
+                                // the chapters we did fetch.
+                                Log.warn { "Skipping unavailable chapter page $page" }
+                            }
+                        }
+                    }
+                }
+                .awaitAll()
+        }
+
+        return (rangeStart..pages).flatMap { chaptersByPage[it].orEmpty() }
+    }
+
+    private suspend fun fetchDetailHtml(url: String): String? {
+        val now = System.currentTimeMillis()
+        val cached = detailCacheHtml
+        if (cached != null && detailCacheUrl == url && now - detailCacheAt < DETAIL_CACHE_MS) {
+            return cached
+        }
+        val html = fetchHtml(url)
+        if (html != null) {
+            detailCacheUrl = url
+            detailCacheHtml = html
+            detailCacheAt = now
+        }
+        return html
+    }
+
+    private fun loadCachedChapters(cacheKey: String): List<ChapterInfo>? {
+        val encoded = try {
+            deps.preferences.getString(cacheKey).get()
+        } catch (e: Exception) {
+            return null
+        }
+        if (encoded.isBlank()) return null
+        val decoded = decodeNovelfireChapterCache(encoded) ?: return null
+        if (System.currentTimeMillis() - decoded.first > CHAPTER_CACHE_MAX_AGE_MS) return null
+        touchChapterCache(cacheKey)
+        return decoded.second
+    }
+
+    private fun saveCachedChapters(cacheKey: String, chapters: List<ChapterInfo>) {
+        try {
+            deps.preferences.getString(cacheKey)
+                .set(encodeNovelfireChapterCache(chapters, System.currentTimeMillis()))
+            touchChapterCache(cacheKey)
+        } catch (e: Exception) {
+            Log.warn { "Could not cache the chapter list: ${e.message}" }
+        }
+    }
+
+    /** Keeps the most recently used books so preferences cannot grow forever. */
+    private fun touchChapterCache(cacheKey: String) {
+        try {
+            val index = deps.preferences.getString(CHAPTER_CACHE_INDEX_KEY)
+            val entries = index.get()
+                .lineSequence()
+                .filter { it.isNotBlank() && it != cacheKey }
+                .toMutableList()
+            entries.add(0, cacheKey)
+            while (entries.size > CHAPTER_CACHE_MAX_ENTRIES) {
+                deps.preferences.getString(entries.removeAt(entries.size - 1)).delete()
+            }
+            index.set(entries.joinToString("\n"))
+        } catch (e: Exception) {
+            Log.warn { "Could not update the chapter cache index: ${e.message}" }
+        }
+    }
+
+    private suspend fun fetchHtml(url: String, forceRefresh: Boolean = true): String? {
         val ktorHtml = try {
-            fetchHtmlWithRetry(url)
+            fetchHtmlWithRetry(url, forceRefresh)
         } catch (e: Exception) {
             Log.warn { "Error requesting $url: ${e.message}" }
             null
@@ -443,12 +581,15 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
         return null
     }
 
-    private suspend fun fetchHtmlWithRetry(url: String): String? {
+    private suspend fun fetchHtmlWithRetry(url: String, forceRefresh: Boolean = true): String? {
         repeat(NOVELFIRE_MAX_ATTEMPTS) { attempt ->
-            // List pages change whenever a chapter is released. Serving a cached
-            // copy made a refresh show the old chapter list even after the
-            // WebView displayed the new chapter.
-            val response = client.get(requestBuilder(url).apply { forceRefresh() })
+            // The newest chapter page must not come from the cache; older pages
+            // are immutable and may be served from it.
+            val response = client.get(
+                requestBuilder(url).apply {
+                    if (forceRefresh) forceRefresh()
+                }
+            )
             val body = response.bodyAsText()
 
             // A bare 403/503 is Cloudflare's block even when the body has none
@@ -478,9 +619,9 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
      * Last resort for Cloudflare challenges: render the page in the WebView
      * backed browser engine, which can execute the challenge JavaScript.
      */
-    private suspend fun fetchHtmlViaBrowser(url: String): String? {
-        return try {
-            if (!deps.httpClients.browser.isAvailable()) return null
+    private suspend fun fetchHtmlViaBrowser(url: String): String? = browserMutex.withLock {
+        try {
+            if (!deps.httpClients.browser.isAvailable()) return@withLock null
             val result = deps.httpClients.browser.fetch(
                 url = url,
                 selector = ".chapter-list, .header-stats, #content",
@@ -505,5 +646,78 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
         document.select(".box-ads, .box-notification").remove()
         document.select("*").forEach { if (it.tagName().startsWith("nf")) it.remove() }
         return document.select("#content p").map { Text(it.text()) }
+    }
+}
+
+
+// ─────────────────────────────────────────────────────────────
+// Chapter-list cache
+// ─────────────────────────────────────────────────────────────
+
+internal fun novelfireCacheKey(novelPath: String): String {
+    val safe = novelPath.replace(Regex("[^A-Za-z0-9._-]"), "_").take(64)
+    return "nf_chapters_${safe}_${novelPath.hashCode().toString(16)}"
+}
+
+/**
+ * Cached chapters are a contiguous prefix of the site's chapter list, so newly
+ * fetched tail pages are appended after removing the overlap.
+ */
+internal fun mergeNovelfireChapters(
+    cached: List<ChapterInfo>,
+    fetched: List<ChapterInfo>,
+): List<ChapterInfo> {
+    if (fetched.isEmpty()) return cached
+    val fetchedKeys = fetched.mapTo(HashSet(fetched.size)) { it.key }
+    val prefix = cached.filter { it.key !in fetchedKeys }
+    val seen = prefix.mapTo(HashSet(prefix.size)) { it.key }
+    val appended = fetched.filter { seen.add(it.key) }
+    return prefix + appended
+}
+
+@OptIn(ExperimentalEncodingApi::class)
+internal fun encodeNovelfireChapterCache(chapters: List<ChapterInfo>, savedAt: Long): String {
+    val text = buildString {
+        append("v1\t").append(savedAt).append('\n')
+        for (chapter in chapters) {
+            append(chapter.key).append('\t')
+            append(chapter.name.replace('\t', ' ').replace('\n', ' ').replace('\r', ' '))
+                .append('\t')
+            append(chapter.number).append('\t')
+            append(chapter.dateUpload).append('\t')
+            append(chapter.type).append('\n')
+        }
+    }
+    val compressed = ByteArrayOutputStream()
+    GZIPOutputStream(compressed).use { it.write(text.toByteArray(Charsets.UTF_8)) }
+    return Base64.Default.encode(compressed.toByteArray())
+}
+
+@OptIn(ExperimentalEncodingApi::class)
+internal fun decodeNovelfireChapterCache(encoded: String): Pair<Long, List<ChapterInfo>>? {
+    return try {
+        val text = GZIPInputStream(ByteArrayInputStream(Base64.Default.decode(encoded)))
+            .use { it.readBytes() }
+            .toString(Charsets.UTF_8)
+        val lines = text.split('\n')
+        val header = lines.firstOrNull()?.split('\t').orEmpty()
+        if (header.size < 2 || header[0] != "v1") return null
+        val savedAt = header[1].toLongOrNull() ?: return null
+        val chapters = ArrayList<ChapterInfo>(lines.size)
+        for (line in lines.drop(1)) {
+            if (line.isEmpty()) continue
+            val parts = line.split('\t')
+            if (parts.size < 5) return null
+            chapters += ChapterInfo(
+                key = parts[0],
+                name = parts[1],
+                number = parts[2].toFloatOrNull() ?: -1f,
+                dateUpload = parts[3].toLongOrNull() ?: 0L,
+                type = parts[4].toLongOrNull() ?: ChapterInfo.NOVEL,
+            )
+        }
+        savedAt to chapters
+    } catch (e: Exception) {
+        null
     }
 }
