@@ -2,12 +2,12 @@
   {
     "name": "Novel Fire",
     "pkg": "ireader.novelfire.en",
-    "version": "2.17",
-    "code": 17,
+    "version": "2.18",
+    "code": 18,
     "lang": "en",
-    "apk": "ireader-en-novelfire-v2.17.apk",
+    "apk": "ireader-en-novelfire-v2.18.apk",
     "id": 7165539527173321330,
-    "description": "Novel Fire fork with Cloudflare fallback, browser-like cover requests, and fixed chapter refresh",
+    "description": "Novel Fire fork with Cloudflare fallback, lazy-cover handling, and fixed chapter refresh",
     "nsfw": false
   },
   {
