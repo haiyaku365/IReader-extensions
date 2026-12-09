@@ -1,14 +1,13 @@
 # Custom extension repo
 
-This folder is a ready-to-publish IReader extension repo containing only the fixed
-Novel Fire v2.12 extension. No compilation is needed.
+This folder is a ready-to-publish IReader extension repo containing the fixed
+Novel Fire v2.13 extension. No compilation is needed.
 
 ## Files
 
 ```
 index.min.json
-apk/ireader-en-novelfire-v2.12.apk
-icon/ireader-en-novelfire-v2.12.png
+apk/ireader-en-novelfire-v2.13.apk
 ```
 
 ## Publishing
