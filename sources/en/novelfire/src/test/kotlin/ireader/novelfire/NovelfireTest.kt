@@ -89,6 +89,19 @@ class NovelfireTest {
     }
 
     @Test
+    fun `last chapter page ignores unrelated page links`() {
+        val html = """
+            <a href="/latest-release-novels?page=900">Recent updates</a>
+            <ul class="pagination">
+                <li><a href="/book/shadow-slave/chapters?page=3">3</a></li>
+            </ul>
+            <input id="gotochapno" type="number" max="1117">
+        """.trimIndent()
+
+        assertEquals(12, novelfireLastPage(html))
+    }
+
+    @Test
     fun `cloudflare challenge pages are detected`() {
         assertTrue(isNovelfireChallenge("<title>Just a moment...</title>"))
         assertTrue(isNovelfireChallenge("<script src=\"https://challenges.cloudflare.com/turnstile\"></script>"))

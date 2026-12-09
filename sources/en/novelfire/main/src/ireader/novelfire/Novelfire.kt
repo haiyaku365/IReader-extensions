@@ -5,6 +5,7 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.HeadersBuilder
 import io.ktor.http.HttpHeaders
+import ireader.core.http.forceRefresh
 import ireader.core.log.Log
 import ireader.core.source.Dependencies
 import ireader.core.source.SourceFactory
@@ -33,6 +34,7 @@ internal const val NOVELFIRE_CHAPTERS_PER_PAGE = 100
 internal const val NOVELFIRE_MAX_ATTEMPTS = 4
 internal const val NOVELFIRE_DEFAULT_RETRY_MS = 10_000L
 internal const val NOVELFIRE_MAX_RETRY_MS = 30_000L
+internal const val NOVELFIRE_PAGE_DELAY_MS = 300L
 
 internal fun novelfireChapterPages(totalChapters: Int): Int =
     (totalChapters + NOVELFIRE_CHAPTERS_PER_PAGE - 1) / NOVELFIRE_CHAPTERS_PER_PAGE
@@ -68,7 +70,7 @@ internal fun parseNovelfireChapterCount(html: String): Int =
  */
 internal fun novelfireLastPage(html: String): Int {
     val doc = Ksoup.parse(html)
-    val paginationPages = doc.select("a[href]")
+    val paginationPages = doc.select(".pagination a[href]")
         .mapNotNull { link ->
             Regex("[?&]page=(\\d+)").find(link.attr("href"))?.groupValues?.get(1)?.toIntOrNull()
         }
@@ -254,6 +256,21 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
             pageContentSelector = "#content"
         )
 
+    /**
+     * Chapter pages are behind the same Cloudflare challenge as the chapter
+     * list, so use the challenge-aware fetcher instead of the default client.
+     * Without this a WebView can open the chapter while the reader still gets
+     * an empty page.
+     */
+    override suspend fun getContentRequest(
+        chapter: ChapterInfo,
+        commands: List<Command<*>>,
+    ): Document {
+        val html = fetchHtml(chapter.key)
+            ?: throw Exception("Unable to fetch ${chapter.key}. The site may be blocking requests.")
+        return Ksoup.parse(html)
+    }
+
     // ═══════════════════════════════════════════════════════════════
     // 📚 CUSTOM: Paginated Chapter Fetching
     // ═══════════════════════════════════════════════════════════════
@@ -278,7 +295,10 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
 
             val html = fetchHtml(novelfireChapterPageUrl(baseUrl, novelPath, page))
             if (html == null) {
-                Log.error { "Skipping unavailable chapter page $page" }
+                // Keep this below error level: the app treats the last error log
+                // as a rate-limit signal and would discard the chapters we did
+                // fetch.
+                Log.warn { "Skipping unavailable chapter page $page" }
                 page--
                 continue
             }
@@ -294,6 +314,9 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
                 continue
             }
 
+            // The site throttles bursts of chapter-page requests. A small pause
+            // keeps a refresh from tripping its rate limit and losing pages.
+            if (page > 1) delay(NOVELFIRE_PAGE_DELAY_MS)
             page--
         }
 
@@ -311,7 +334,7 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
         val ktorHtml = try {
             fetchHtmlWithRetry(url)
         } catch (e: Exception) {
-            Log.error { "Error requesting $url: ${e.message}" }
+            Log.warn { "Error requesting $url: ${e.message}" }
             null
         }
         if (ktorHtml != null && !isNovelfireChallenge(ktorHtml)) {
@@ -324,20 +347,26 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
         }
 
         if (ktorHtml != null && isNovelfireChallenge(ktorHtml)) {
-            Log.error { "Cloudflare challenge was not solved for $url" }
+            Log.warn { "Cloudflare challenge was not solved for $url" }
         }
         return null
     }
 
     private suspend fun fetchHtmlWithRetry(url: String): String? {
         repeat(NOVELFIRE_MAX_ATTEMPTS) { attempt ->
-            val response = client.get(requestBuilder(url))
+            // List pages change whenever a chapter is released. Serving a cached
+            // copy made a refresh show the old chapter list even after the
+            // WebView displayed the new chapter.
+            val response = client.get(requestBuilder(url).apply { forceRefresh() })
             val body = response.bodyAsText()
             val rateLimited = response.status.value == 429 ||
                 body.contains("you are being rate limited", ignoreCase = true)
             if (!rateLimited) return body
 
-            Log.error { "Rate limited by Novelfire for $url (attempt ${attempt + 1})" }
+            // Warn, not error: a retry that succeeds must not leave the shared
+            // "last error" poisoned with a rate-limit message, because the app
+            // treats that as a failed refresh and drops every fetched chapter.
+            Log.warn { "Rate limited by Novelfire for $url (attempt ${attempt + 1})" }
             if (attempt == NOVELFIRE_MAX_ATTEMPTS - 1) return null
             delay(
                 novelfireRetryDelayMs(
@@ -365,11 +394,11 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
             if (result.isSuccess && result.responseBody.isNotBlank()) {
                 result.responseBody
             } else {
-                Log.error { "Browser engine failed for $url: ${result.error ?: result.statusCode}" }
+                Log.warn { "Browser engine failed for $url: ${result.error ?: result.statusCode}" }
                 null
             }
         } catch (e: Exception) {
-            Log.error { "Browser engine error for $url: ${e.message}" }
+            Log.warn { "Browser engine error for $url: ${e.message}" }
             null
         }
     }
