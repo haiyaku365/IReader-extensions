@@ -2,12 +2,12 @@
   {
     "name": "Novel Fire",
     "pkg": "ireader.novelfire.en",
-    "version": "2.16",
-    "code": 16,
+    "version": "2.17",
+    "code": 17,
     "lang": "en",
-    "apk": "ireader-en-novelfire-v2.16.apk",
+    "apk": "ireader-en-novelfire-v2.17.apk",
     "id": 7165539527173321330,
-    "description": "Novel Fire fork that loads pages through the WebView and shows covers",
+    "description": "Novel Fire fork with Cloudflare fallback, browser-like cover requests, and fixed chapter refresh",
     "nsfw": false
   },
   {
