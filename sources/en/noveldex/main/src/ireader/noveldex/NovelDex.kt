@@ -37,7 +37,8 @@ import tachiyomix.annotations.Extension
  * Catalogue data comes from the site's public read-only `/api/ai` catalogue API.
  * Chapter text uses the same client-side decryption pipeline as the site's own
  * reader (RSC flight payload + XOR key derivation) and is only used for free,
- * publicly readable chapters. Paid chapters are listed but never unlocked here.
+ * publicly readable chapters. Paid chapters are skipped entirely: the app has no
+ * "do not download" marker, so listing them only makes the downloader retry and fail.
  */
 @Extension
 @AutoSourceId(seed = "NovelDex")
@@ -364,16 +365,19 @@ abstract class NovelDex(private val deps: Dependencies) : SourceFactory(deps = d
                 val chapter = element.jsonObject
                 val number = chapter.float("number")
                 val title = chapter.str("title").ifBlank { "Chapter ${numberStr(number)}" }
-                val isFree = chapter.bool("is_free")
+                // Paid chapters can't be read or downloaded, and the app's downloader
+                // has no "skip this chapter" marker. Don't list them: otherwise they get
+                // queued and every download attempt fails.
+                if (!chapter.bool("is_free")) return@forEach
                 chapters.add(
                     ChapterInfo(
                         key = chapter.str("url").ifBlank {
                             "$baseUrl/series/novel/$slug/chapter/${numberStr(number)}"
                         },
-                        name = if (isFree) title else "$title [Paid]",
+                        name = title,
                         dateUpload = chapter.str("published_at").epochMillis(),
                         number = number,
-                        scanlator = if (isFree) "free" else "paid",
+                        scanlator = "free",
                     )
                 )
             }
@@ -387,7 +391,8 @@ abstract class NovelDex(private val deps: Dependencies) : SourceFactory(deps = d
         chapter: ChapterInfo,
         commands: List<Command<*>>,
     ): List<Page> {
-        // Never attempt to unlock paid or early-access chapters.
+        // Legacy libraries may still hold paid rows saved before they were skipped
+        // during chapter listing. Never attempt to unlock those either.
         if (chapter.scanlator == "paid" || chapter.name.contains("[Paid]", ignoreCase = true)) {
             return emptyList()
         }
