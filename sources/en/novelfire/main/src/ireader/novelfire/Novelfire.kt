@@ -20,6 +20,7 @@ import ireader.core.source.model.Page
 import ireader.core.source.model.Text
 import com.fleeksoft.ksoup.Ksoup
 import com.fleeksoft.ksoup.nodes.Document
+import com.fleeksoft.ksoup.nodes.Element
 import kotlinx.coroutines.delay
 import tachiyomix.annotations.Extension
 import tachiyomix.annotations.AutoSourceId
@@ -50,6 +51,17 @@ internal const val NOVELFIRE_USER_AGENT =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.6478.71 Mobile Safari/537.36"
 internal const val NOVELFIRE_COVER_ACCEPT =
     "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+
+// The site lazy-loads covers: raw HTML has a 1x1 gif in `src` and the real
+// image in `data-src`. Browser-rendered HTML swaps it into `src`, so read the
+// first real URL instead of trusting one attribute.
+internal fun novelfireRealCoverUrl(container: Element): String? {
+    val image = container.selectFirst("img") ?: return null
+    return listOf("data-src", "data-lazy-src", "data-original", "src")
+        .asSequence()
+        .map { image.attr(it).trim() }
+        .firstOrNull { it.isNotBlank() && !it.startsWith("data:", ignoreCase = true) }
+}
 
 internal fun novelfireChapterPages(totalChapters: Int): Int =
     (totalChapters + NOVELFIRE_CHAPTERS_PER_PAGE - 1) / NOVELFIRE_CHAPTERS_PER_PAGE
@@ -199,6 +211,32 @@ abstract class Novelfire(private val deps: Dependencies) : SourceFactory(deps = 
         val html = fetchHtml(manga.key)
             ?: throw Exception("Unable to fetch ${manga.key}. The site may be blocking requests.")
         return Ksoup.parse(html)
+    }
+
+    /**
+     * Raw listing HTML keeps the real cover in `data-src`, so the configured
+     * `src` attribute yields the lazy placeholder data URI.
+     */
+    override fun parseMangaFromElement(element: Element, fetcher: BaseExploreFetcher): MangaInfo {
+        val manga = super.parseMangaFromElement(element, fetcher)
+        val realCover = novelfireRealCoverUrl(element) ?: return manga
+        return manga.copy(cover = getAbsoluteUrl(realCover))
+    }
+
+    /**
+     * Detail pages have the same lazy placeholder. If the configured cover is
+     * a data URI, recover the real URL from the image attributes or the
+     * page's Open Graph image.
+     */
+    override fun detailParse(document: Document): MangaInfo {
+        val manga = super.detailParse(document)
+        if (manga.cover.isNotBlank() && !manga.cover.startsWith("data:", ignoreCase = true)) {
+            return manga
+        }
+        val realCover = novelfireRealCoverUrl(document.selectFirst(".cover") ?: document)
+            ?: document.selectFirst("meta[property=og:image]")?.attr("content")
+            ?: return manga
+        return manga.copy(cover = getAbsoluteUrl(realCover))
     }
 
     // ═══════════════════════════════════════════════════════════════

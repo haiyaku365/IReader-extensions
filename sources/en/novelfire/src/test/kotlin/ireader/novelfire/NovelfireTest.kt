@@ -3,6 +3,7 @@ package ireader.novelfire
 import com.fleeksoft.ksoup.Ksoup
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -166,5 +167,54 @@ class NovelfireTest {
             "https://novelfire.net/server-1/demonic-ponstar-system.jpg",
             detailCover?.attr(NOVELFIRE_DETAIL_COVER_ATT),
         )
+    }
+
+    @Test
+    fun `lazy loaded covers read the real data-src url`() {
+        val html = """
+            <div class="novel-item">
+                <figure class="novel-cover">
+                    <img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="
+                         data-src="/server-1/shadow-slave.jpg" alt="Shadow Slave">
+                </figure>
+            </div>
+        """.trimIndent()
+
+        val element = Ksoup.parse(html).selectFirst(".novel-item")!!
+        assertEquals("/server-1/shadow-slave.jpg", novelfireRealCoverUrl(element))
+    }
+
+    @Test
+    fun `cover url prefers data-src but keeps a real src`() {
+        val lazy = Ksoup.parse(
+            """
+            <div class="novel-item">
+                <img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="
+                     data-src="https://novelfire.net/server-1/demonic-ponstar-system.jpg">
+            </div>
+            """.trimIndent()
+        ).selectFirst(".novel-item")!!
+        assertEquals(
+            "https://novelfire.net/server-1/demonic-ponstar-system.jpg",
+            novelfireRealCoverUrl(lazy),
+        )
+
+        val plain = Ksoup.parse(
+            """
+            <div class="novel-item">
+                <img src="/server-1/demonic-ponstar-system.jpg">
+            </div>
+            """.trimIndent()
+        ).selectFirst(".novel-item")!!
+        assertEquals("/server-1/demonic-ponstar-system.jpg", novelfireRealCoverUrl(plain))
+
+        val placeholderOnly = Ksoup.parse(
+            """
+            <div class="novel-item">
+                <img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==">
+            </div>
+            """.trimIndent()
+        ).selectFirst(".novel-item")!!
+        assertNull(novelfireRealCoverUrl(placeholderOnly))
     }
 }
